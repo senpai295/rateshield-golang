@@ -208,3 +208,8 @@ go run ./example
 ```bash
 go test -race ./...
 ```
+
+
+### License
+
+MIT. See the [LICENSE](https://github.com/senpai295/rateshield-golang/blob/main/LICENSE) file.
