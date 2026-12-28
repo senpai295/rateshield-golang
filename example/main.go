@@ -34,21 +34,31 @@ func main() {
 	}
 	defer limiter.Close()
 
-	bl := banlist.New()
+	bans, err := banlist.NewBanList(nil)
+	if err != nil {
+		log.Error("create ban list", "err", err)
+		os.Exit(1)
+	}
+
+	mw, err := nethttp.NewMiddleware(nethttp.Options{
+		Limit:   10,
+		Window:  time.Minute,
+		Store:   limiter,
+		BanList: bans,
+		KeyFunc: apiKeyFunc,
+		Logger:  log,
+	})
+	if err != nil {
+		log.Error("create rate limiter", "err", err)
+		os.Exit(1)
+	}
+	defer mw.Close()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
-
-	handler := nethttp.Middleware(nethttp.Options{
-		Limit:   10,
-		Window:  time.Minute,
-		Store:   limiter,
-		BanList: bl,
-		KeyFunc: apiKeyFunc,
-	})(mux)
 
 	addr := os.Getenv("ADDR")
 	if addr == "" {
@@ -57,7 +67,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           handler,
+		Handler:           mw.Wrap(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -81,41 +91,37 @@ func main() {
 }
 
 // newStore selects the rate-limit backend using STORE_TYPE. Memory is the
-// default; PostgreSQL requires DATABASE_URL.
+// default; PostgreSQL and MongoDB require DATABASE_URL.
 func newStore(log *slog.Logger) (store.Store, error) {
 	switch os.Getenv("STORE_TYPE") {
 	case "", "memory":
 		log.Info("using in-memory rate-limit store")
 		return store.NewMemoryStore(), nil
+
 	case "postgres":
-		databaseURL := os.Getenv("DATABASE_URL")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		pgStore, err := postgres.New(ctx, databaseURL)
+		pgStore, err := postgres.New(ctx, os.Getenv("DATABASE_URL"))
 		if err != nil {
 			return nil, err
 		}
 		log.Info("using PostgreSQL rate-limit store")
 		return pgStore, nil
+
 	case "mongodb":
-		databaseURL := os.Getenv("DATABASE_URL")
-		databaseName := os.Getenv("DATABASE_NAME")
-
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-
 		defer cancel()
 
-		mgStore, err := mongodb.New(ctx, databaseURL, databaseName, "")
+		mgStore, err := mongodb.New(ctx, os.Getenv("DATABASE_URL"), os.Getenv("DATABASE_NAME"), "")
 		if err != nil {
 			return nil, err
 		}
 		log.Info("using MongoDB rate-limit store")
-
 		return mgStore, nil
 
 	default:
-		return nil, errors.New("STORE_TYPE must be either memory or postgres")
+		return nil, errors.New("STORE_TYPE must be memory, postgres or mongodb")
 	}
 }
 
@@ -134,6 +140,9 @@ func hashKey(key string) string {
 // apiKeyFunc is a nethttp.Options.KeyFunc. Requests with a valid X-Api-Key
 // share one limit per key. Unknown or missing keys are counted against the
 // client IP address, so random key values cannot escape the limit.
+//
+// Only keys that pass validation are used as limit keys. An unvalidated key
+// would let a client rotate values to get a fresh allowance each time.
 func apiKeyFunc(r *http.Request) string {
 	if apiKey := r.Header.Get("X-Api-Key"); apiKey != "" {
 		h := hashKey(apiKey)
